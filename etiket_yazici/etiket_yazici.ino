@@ -4,17 +4,16 @@
 #include <DNSServer.h>
 #include <Preferences.h>
 #include <Update.h>
-#include <esp_ota_ops.h>
 #include <BLEDevice.h>
 #include <BLEUtils.h>
 #include <BLEScan.h>
 #include <BLEAdvertisedDevice.h>
 
-// ======= ESP32'NIN OLUSTURACAGI WI-FI AGI =======
-const char* AP_SSID = "ESP32-Etiket";
-const char* AP_PASS = "12345678";
-const char* FW_VER  = "v2.0-OTA";
-// ================================================
+// ======= SURUM VE WI-FI AP AYARLARI =======
+const char* FW_VERSION = "v2.2-OTA";
+const char* AP_SSID    = "ESP32-Etiket";
+const char* AP_PASS    = "12345678";
+// ==========================================
 
 static const char* PRINTER_NAME = "P2_30BB";
 static const char* PRINTER_MAC  = "86:67:7a:bb:30:bb";
@@ -33,8 +32,12 @@ BLEClient* pClient = nullptr;
 BLERemoteCharacteristic* pWriteChar = nullptr;
 volatile bool bleConnected = false;
 bool isPrinting = false;
-bool isUpdating = false;
-bool otaOk = false;
+
+bool otaInProgress = false;
+bool otaSuccess = false;
+String otaErr = "";
+bool shouldReboot = false;
+unsigned long rebootAt = 0;
 
 class PrinterClientCallback : public BLEClientCallbacks {
   void onConnect(BLEClient* client) override {
@@ -50,7 +53,7 @@ class PrinterClientCallback : public BLEClientCallbacks {
 static PrinterClientCallback clientCallbacks;
 
 bool isPrinterReady() {
-  return !isUpdating && bleConnected && pClient != nullptr && pClient->isConnected() && pWriteChar != nullptr;
+  return !otaInProgress && bleConnected && pClient != nullptr && pClient->isConnected() && pWriteChar != nullptr;
 }
 
 String jsonEscape(const String& in) {
@@ -213,7 +216,7 @@ size_t utf8ToCp857(const String& src, uint8_t* dst, size_t maxLen) {
 }
 
 bool connectToPrinter() {
-  if (isUpdating) return false;
+  if (otaInProgress) return false;
   if (isPrinterReady()) return true;
 
   Serial.println("[BLE] Yazici araniyor...");
@@ -284,16 +287,16 @@ R"HTML(<!DOCTYPE html>
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>ESP32-S3 Etiket İstasyonu</title>
 <style>
-  * { box-sizing: border-box; }
+- { box-sizing: border-box; }
   body { font-family: system-ui, -apple-system, sans-serif; background: #101012; color: #eee; margin: 0; padding: 12px; }
   .card { max-width: 500px; margin: auto; background: #1c1c20; padding: 16px; border-radius: 14px; }
-  h2 { margin: 0 0 10px; font-size: 1.18rem; display: flex; justify-content: space-between; align-items: center; }
-  .badge { font-size: .72rem; background: #2d2d35; color: #93c5fd; padding: 3px 8px; border-radius: 99px; }
+  h2 { margin: 0 0 10px; font-size: 1.15rem; display: flex; justify-content: space-between; align-items: center; }
+  .badge { font-size: .72rem; background: #14532d; color: #86efac; padding: 3px 9px; border-radius: 99px; font-weight: 700; }
   .status { padding: 9px 12px; border-radius: 9px; margin-bottom: 12px; font-weight: 600; font-size: .88rem; display: flex; justify-content: space-between; align-items: center; gap: 8px; }
   .ok { background: #143622; color: #7dffb0; }
   .err { background: #3d1818; color: #ff8a8a; }
-  .tabs { display: flex; gap: 5px; margin-bottom: 12px; }
-  .tab { flex: 1; padding: 9px 2px; background: #28282f; color: #bbb; border: none; border-radius: 8px; font-weight: 600; font-size: .84rem; cursor: pointer; margin: 0; }
+  .tabs { display: flex; gap: 4px; margin-bottom: 12px; }
+  .tab { flex: 1; padding: 9px 2px; background: #28282f; color: #bbb; border: none; border-radius: 8px; font-weight: 600; font-size: .78rem; cursor: pointer; margin: 0; }
   .tab.active { background: #2563eb; color: #fff; }
   .pane { display: none; }
   .pane.active { display: block; }
@@ -308,14 +311,17 @@ R"HTML(<!DOCTYPE html>
   .preview-wrap { background: #27272e; padding: 10px; border-radius: 10px; margin-top: 12px; text-align: center; }
   .preview-info { font-size: .76rem; color: #a1a1aa; margin-bottom: 6px; }
   canvas { background: #fff; max-width: 100%; height: auto; border: 2px dashed #555; border-radius: 6px; image-rendering: pixelated; }
+  #drawCanvas { border: 2px solid #2563eb; touch-action: none; cursor: crosshair; }
   button { width: 100%; padding: 11px; border: none; border-radius: 9px; font-size: .96rem; font-weight: 600; cursor: pointer; margin-top: 10px; }
   .btn-print { background: #2563eb; color: #fff; font-size: 1rem; padding: 13px; }
   .btn-print:disabled { background: #444; color: #999; cursor: not-allowed; }
-  .btn-save { background: #15803d; color: #fff; font-size: .88rem; padding: 9px; }
-  .btn-ota { background: #7c3aed; color: #fff; font-size: .96rem; padding: 12px; }
+  .btn-ota { background: #7c3aed; color: #fff; padding: 12px; }
   .btn-ota:disabled { background: #444; color: #999; cursor: not-allowed; }
-  .btn-warn { background: #991b1b; color: #fecaca; font-size: .86rem; padding: 9px; }
+  .btn-save { background: #15803d; color: #fff; font-size: .88rem; padding: 9px; }
   .btn-sub { background: #2f2f38; color: #eee; font-size: .84rem; padding: 9px; }
+  .btn-tool { background: #2f2f38; color: #ddd; font-size: .82rem; padding: 8px 6px; margin-top: 6px; }
+  .btn-tool.active { background: #2563eb; color: #fff; }
+  .btn-warn { background: #991b1b; color: #fecaca; font-size: .86rem; padding: 10px; }
   .btn-sm { width: auto; margin: 0; padding: 6px 10px; font-size: .78rem; background: #2f2f38; color: #fff; border-radius: 7px; }
   .btn-del { width: auto; margin: 0; padding: 6px 9px; font-size: .78rem; background: #7f1d1d; color: #fecaca; border-radius: 7px; }
   .box { background: #232329; padding: 10px 12px; border-radius: 10px; margin-top: 12px; border: 1px solid #32323c; }
@@ -323,15 +329,18 @@ R"HTML(<!DOCTYPE html>
   .preset-item { display: flex; justify-content: space-between; align-items: center; gap: 6px; padding: 7px 0; border-bottom: 1px solid #32323c; }
   .preset-item:last-child { border-bottom: none; }
   .preset-name { font-size: .88rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
-  .prog-bg { width: 100%; height: 14px; background: #2b2b34; border-radius: 99px; overflow: hidden; margin-top: 10px; display: none; }
-  .prog-bar { width: 0%; height: 100%; background: #8b5cf6; transition: width .15s; }
-  .ota-note { font-size: .8rem; color: #a1a1aa; line-height: 1.45; margin-top: 8px; }
-  #msg { margin-top: 10px; font-size: .88rem; color: #93c5fd; min-height: 1.2em; text-align: center; }
+  .prog-bg { width: 100%; height: 14px; background: #2c2c34; border-radius: 99px; overflow: hidden; margin-top: 10px; display: none; }
+  .prog-fill { height: 100%; width: 0%; background: linear-gradient(90deg, #7c3aed, #2563eb); transition: width .15s; }
+  .sys-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; font-size: .83rem; margin-top: 6px; }
+  .sys-cell { background: #2a2a32; padding: 8px 10px; border-radius: 8px; }
+  .sys-cell span { display: block; color: #9ca3af; font-size: .74rem; }
+  .note { font-size: .79rem; color: #a1a1aa; line-height: 1.45; margin-top: 6px; }
+  #msg, #otaMsg { margin-top: 10px; font-size: .88rem; color: #93c5fd; min-height: 1.2em; text-align: center; }
 </style>
 </head>)HTML"
 R"HTML(<body>
 <div class="card">
-  <h2>ESP32-S3 Etiket İstasyonu <span class="badge" id="fwBadge">v2.0-OTA</span></h2>
+  <h2>ESP32-S3 Etiket İstasyonu <span class="badge" id="fwBadge">v2.2-OTA</span></h2>
   <div id="st" class="status err">
     <span id="stText">Kontrol ediliyor...</span>
     <button class="btn-sm" onclick="reconnect()">Yeniden Bağlan</button>
@@ -339,13 +348,14 @@ R"HTML(<body>
 
   <div class="tabs">
     <button class="tab active" onclick="setTab('txt', this)">Metin</button>
-    <button class="tab" onclick="setTab('qr', this)">QR Kod</button>
+    <button class="tab" onclick="setTab('qr', this)">QR</button>
     <button class="tab" onclick="setTab('img', this)">Resim</button>
+    <button class="tab" onclick="setTab('draw', this)">Çizim</button>
     <button class="tab" onclick="setTab('ota', this)">OTA</button>
   </div>
 
   <div id="pane-txt" class="pane active">
-    <label>Etiket Metni (Türkçe tam destekli)</label>
+    <label>Etiket Metni (Seri no için {n} veya {0n} yazabilirsin)</label>
     <textarea id="text" rows="3" oninput="renderPreview()">ESP32-S3
 Güç & Şarj Modülü</textarea>
 
@@ -381,10 +391,18 @@ Güç & Şarj Modülü</textarea>
       </div>
     </div>
 
-    <div class="chk-row">
-      <label class="chk"><input id="border" type="checkbox" onchange="renderPreview()"> Çerçeve</label>
-      <label class="chk"><input id="invert" type="checkbox" onchange="renderPreview()"> Ters Renk</label>
-      <label class="chk"><input id="rotTxt" type="checkbox" onchange="renderPreview()"> 90° Döndür</label>
+    <div class="row">
+      <div>
+        <label>Seri No Başlangıcı ({n} / {0n})</label>
+        <input id="seqStart" type="number" min="0" max="9999" value="1" oninput="renderPreview()">
+      </div>
+      <div style="display:flex; align-items:flex-end;">
+        <div class="chk-row" style="margin:0 0 6px 0;">
+          <label class="chk"><input id="border" type="checkbox" onchange="renderPreview()"> Çerçeve</label>
+          <label class="chk"><input id="invert" type="checkbox" onchange="renderPreview()"> Ters</label>
+          <label class="chk"><input id="rotTxt" type="checkbox" onchange="renderPreview()"> 90°</label>
+        </div>
+      </div>
     </div>
   </div>
 
@@ -449,35 +467,64 @@ Güç & Şarj Modülü</textarea>
     </div>
   </div>
 
-  <div id="pane-ota" class="pane">
-    <div id="otaStatus" class="status err">OTA bölümü kontrol ediliyor...</div>
-    <label>Derlenmiş Yazılım Dosyası (.ino.bin)</label>
-    <input id="otaFile" type="file" accept=".bin">
-    <button id="otaBtn" class="btn-ota" onclick="uploadOta()">Kablosuz Güncellemeyi Başlat (OTA)</button>
-    <div class="prog-bg" id="otaProgWrap"><div class="prog-bar" id="otaProgBar"></div></div>
-    <div class="ota-note">
-      1. Yalnızca <b>.ino.bin</b> dosyasını seç (bootloader veya partitions dosyasını seçme).<br>
-      2. Güncelleme sırasında ESP32'nin gücünü kesme; işlem bitince kart otomatik yeniden başlar.<br>
-      3. Kayıtlı ayarlar ve şablonlar (NVS) OTA sonrası silinmez.
+  <div id="pane-draw" class="pane">
+    <div class="row">
+      <button id="btnPen" class="btn-tool active" onclick="setDrawTool('pen')">Kalem</button>
+      <button id="btnEraser" class="btn-tool" onclick="setDrawTool('eraser')">Silgi</button>
+      <button class="btn-tool" onclick="undoDraw()">Geri Al</button>
+      <button class="btn-tool" onclick="clearDraw()">Temizle</button>
     </div>
-    <button class="btn-warn" onclick="rebootEsp()">ESP32'yi Yeniden Başlat</button>
+    <label>Kalem / Silgi Kalınlığı (<span id="penVal">6</span> px)</label>
+    <input id="penSize" type="range" min="2" max="24" value="6" oninput="document.getElementById('penVal').textContent=this.value">
+    <div class="preview-wrap" style="margin-top:8px;">
+      <div class="preview-info" id="drawInfo">Çizim Alanı: 48 mm x 30 mm (384 x 240 px)</div>
+      <canvas id="drawCanvas" width="384" height="240"></canvas>
+    </div>
   </div>
 
-  <div class="preview-wrap" id="previewBox">
-    <div class="preview-info" id="previewInfo">Önizleme: 48 mm x 30 mm (384 x 240 px)</div>
-    <canvas id="preview" width="384" height="240"></canvas>
+  <div id="pane-ota" class="pane">
+    <div class="box" style="margin-top:0;">
+      <div class="box-title">Kablosuz Yazılım Güncelleme (Web OTA)</div>
+      <label>Derlenmiş Firmware Dosyasını Seç (.ino.bin)</label>
+      <input id="otaFile" type="file" accept=".bin,application/octet-stream">
+      <div class="prog-bg" id="otaProgWrap"><div class="prog-fill" id="otaBar"></div></div>
+      <button id="otaBtn" class="btn-ota" onclick="uploadOta()">Kablosuz Güncelle (.bin Yükle)</button>
+      <div id="otaMsg"></div>
+      <div class="note">
+        GitHub Actions'tan indirdiğin zip içindeki <b>etiket_yazici.ino.bin</b> dosyasını seçip yükle. Yükleme sırasında gücü kesme.
+      </div>
+    </div>
+
+    <div class="box">
+      <div class="box-title">ESP32-S3 Sistem Bilgileri</div>
+      <div class="sys-grid" id="sysInfo">
+        <div class="sys-cell"><span>Sürüm</span>-</div>
+        <div class="sys-cell"><span>Boş RAM</span>-</div>
+        <div class="sys-cell"><span>PSRAM</span>-</div>
+        <div class="sys-cell"><span>Flash</span>-</div>
+      </div>
+      <div class="row" style="margin-top:8px;">
+        <button class="btn-sub" onclick="loadSysInfo()">Bilgileri Yenile</button>
+        <button class="btn-warn" onclick="rebootEsp()">ESP32 Yeniden Başlat</button>
+      </div>
+    </div>
   </div>
 
-  <button id="printBtn" class="btn-print" onclick="doPrint()">Etiketi Yazdır</button>
-  <div id="msg"></div>
+  <div id="printSection">
+    <div class="preview-wrap" id="previewBox">
+      <div class="preview-info" id="previewInfo">Önizleme: 48 mm x 30 mm (384 x 240 px)</div>
+      <canvas id="preview" width="384" height="240"></canvas>
+    </div>
 
-  <div id="labelTools">
+    <button id="printBtn" class="btn-print" onclick="doPrint()">Etiketi Yazdır</button>
+    <div id="msg"></div>
+
     <div class="box">
       <div class="box-title">Boşluklu Etiket & Kalıcı Ayarlar (ESP32 Hafızası)</div>
       <div class="row">
         <div>
           <label>Etiket Yüksekliği (mm)</label>
-          <input id="labelH" type="number" min="15" max="120" value="30" oninput="renderPreview()">
+          <input id="labelH" type="number" min="15" max="120" value="30" oninput="renderPreview(); resizeDrawCanvas()">
         </div>
         <div>
           <label>Kopya Adedi</label>
@@ -531,8 +578,107 @@ Güç & Şarj Modülü</textarea>
 R"HTML(<script>
 let activeTab = 'txt';
 let uploadedImg = null;
+let otaUploading = false;
+
 const canvas = document.getElementById('preview');
 const ctx = canvas.getContext('2d', { willReadFrequently: true });
+
+const drawCanvas = document.getElementById('drawCanvas');
+const drawCtx = drawCanvas.getContext('2d', { willReadFrequently: true });
+let drawReady = false;
+let isDrawing = false;
+let drawTool = 'pen';
+let lastPt = null;
+const drawHistory = [];
+
+const pushDrawHistory = () => {
+  if (!drawReady) return;
+  if (drawHistory.length >= 10) drawHistory.shift();
+  drawHistory.push(drawCtx.getImageData(0, 0, drawCanvas.width, drawCanvas.height));
+};
+
+window.resizeDrawCanvas = () => {
+  const mmH = Math.max(15, Math.min(120, parseInt(document.getElementById('labelH').value) || 30));
+  const newH = mmH * 8;
+  if (drawReady && drawCanvas.height === newH) return;
+
+  let tmp = null;
+  if (drawReady) {
+    tmp = document.createElement('canvas');
+    tmp.width = drawCanvas.width;
+    tmp.height = drawCanvas.height;
+    tmp.getContext('2d').drawImage(drawCanvas, 0, 0);
+  }
+  drawCanvas.width = 384;
+  drawCanvas.height = newH;
+  drawCtx.fillStyle = '#ffffff';
+  drawCtx.fillRect(0, 0, drawCanvas.width, drawCanvas.height);
+  if (tmp) drawCtx.drawImage(tmp, 0, 0);
+  drawHistory.length = 0;
+  drawReady = true;
+  document.getElementById('drawInfo').textContent = `Çizim Alanı: 48 mm x ${mmH} mm (384 x ${newH} px)`;
+};
+
+window.setDrawTool = (t) => {
+  drawTool = t;
+  document.getElementById('btnPen').classList.toggle('active', t === 'pen');
+  document.getElementById('btnEraser').classList.toggle('active', t === 'eraser');
+};
+
+window.clearDraw = () => {
+  pushDrawHistory();
+  drawCtx.fillStyle = '#ffffff';
+  drawCtx.fillRect(0, 0, drawCanvas.width, drawCanvas.height);
+};
+
+window.undoDraw = () => {
+  if (!drawHistory.length) return;
+  const snap = drawHistory.pop();
+  if (snap.height === drawCanvas.height && snap.width === drawCanvas.width) {
+    drawCtx.putImageData(snap, 0, 0);
+  }
+};
+
+const getCanvasPos = (e) => {
+  const rect = drawCanvas.getBoundingClientRect();
+  return {
+    x: (e.clientX - rect.left) * (drawCanvas.width / rect.width),
+    y: (e.clientY - rect.top) * (drawCanvas.height / rect.height)
+  };
+};
+
+drawCanvas.addEventListener('pointerdown', (e) => {
+  e.preventDefault();
+  drawCanvas.setPointerCapture(e.pointerId);
+  pushDrawHistory();
+  isDrawing = true;
+  lastPt = getCanvasPos(e);
+  const sz = parseInt(document.getElementById('penSize').value) || 6;
+  drawCtx.fillStyle = (drawTool === 'eraser') ? '#ffffff' : '#000000';
+  drawCtx.beginPath();
+  drawCtx.arc(lastPt.x, lastPt.y, sz / 2, 0, Math.PI * 2);
+  drawCtx.fill();
+});
+
+drawCanvas.addEventListener('pointermove', (e) => {
+  if (!isDrawing) return;
+  e.preventDefault();
+  const pt = getCanvasPos(e);
+  const sz = parseInt(document.getElementById('penSize').value) || 6;
+  drawCtx.strokeStyle = (drawTool === 'eraser') ? '#ffffff' : '#000000';
+  drawCtx.lineWidth = sz;
+  drawCtx.lineCap = 'round';
+  drawCtx.lineJoin = 'round';
+  drawCtx.beginPath();
+  drawCtx.moveTo(lastPt.x, lastPt.y);
+  drawCtx.lineTo(pt.x, pt.y);
+  drawCtx.stroke();
+  lastPt = pt;
+});
+
+const stopDraw = () => { isDrawing = false; lastPt = null; };
+drawCanvas.addEventListener('pointerup', stopDraw);
+drawCanvas.addEventListener('pointercancel', stopDraw);
 
 const QR_EXP = new Uint8Array(512), QR_LOG = new Uint8Array(256);
 (() => {
@@ -730,15 +876,20 @@ const applyBinarizeAndPreview = (useDither, thr, invert) => {
   ctx.putImageData(imgData, 0, 0);
 };
 
-window.renderPreview = () => {
-  const isOta = (activeTab === 'ota');
-  const isRawTxt = (activeTab === 'txt' && document.getElementById('printMode').value === 'raw');
-  document.getElementById('previewBox').style.display = (isOta || isRawTxt) ? 'none' : 'block';
-  document.getElementById('printBtn').style.display = isOta ? 'none' : 'block';
-  document.getElementById('labelTools').style.display = isOta ? 'none' : 'block';
-  if (isOta || isRawTxt) return;
+const formatSeqText = (tpl, num) => {
+  return tpl.split('{0n}').join(String(num).padStart(3, '0')).split('{n}').join(String(num));
+};
 
+window.renderPreview = (overrideTxt) => {
+  if (activeTab === 'ota' || activeTab === 'draw') {
+    document.getElementById('previewBox').style.display = 'none';
+    return;
+  }
   const mmH = Math.max(15, Math.min(120, parseInt(document.getElementById('labelH').value) || 30));
+  const isRawTxt = (activeTab === 'txt' && document.getElementById('printMode').value === 'raw');
+  document.getElementById('previewBox').style.display = isRawTxt ? 'none' : 'block';
+  if (isRawTxt) return;
+
   canvas.width = 384;
   canvas.height = mmH * 8;
 
@@ -749,7 +900,8 @@ window.renderPreview = () => {
     const fs  = parseInt(document.getElementById('fontSize').value) || 34;
     const bld = document.getElementById('bold').value === '1';
     const alg = document.getElementById('align').value;
-    const txt = document.getElementById('text').value;
+    const seq0 = parseInt(document.getElementById('seqStart').value) || 1;
+    const txt = (typeof overrideTxt === 'string') ? overrideTxt : formatSeqText(document.getElementById('text').value, seq0);
 
     const bg = inv ? '#000000' : '#ffffff';
     const fg = inv ? '#ffffff' : '#000000';
@@ -895,13 +1047,33 @@ window.renderPreview = () => {
     `Önizleme: 48 mm x ${(canvas.height / 8).toFixed(1)} mm (${canvas.width} x ${canvas.height} px)`;
 };
 
+window.loadSysInfo = async () => {
+  try {
+    const r = await fetch('/sysinfo');
+    const d = await r.json();
+    document.getElementById('fwBadge').textContent = d.fw;
+    document.getElementById('sysInfo').innerHTML =
+      `<div class='sys-cell'><span>Sürüm</span>${d.fw}</div>` +
+      `<div class='sys-cell'><span>Boş RAM</span>${d.heapKB} KB</div>` +
+      `<div class='sys-cell'><span>PSRAM</span>${d.psramMB} MB</div>` +
+      `<div class='sys-cell'><span>Flash</span>${d.flashMB} MB</div>`;
+  } catch(e) {}
+};
+
 window.setTab = (t, btn) => {
   activeTab = t;
   document.querySelectorAll('.tab').forEach(b => b.classList.remove('active'));
   document.querySelectorAll('.pane').forEach(p => p.classList.remove('active'));
   btn.classList.add('active');
   document.getElementById('pane-' + t).classList.add('active');
-  window.renderPreview();
+  document.getElementById('printSection').style.display = (t === 'ota') ? 'none' : 'block';
+  if (t === 'ota') window.loadSysInfo();
+  else if (t === 'draw') {
+    document.getElementById('previewBox').style.display = 'none';
+    window.resizeDrawCanvas();
+  } else {
+    window.renderPreview();
+  }
 };
 
 window.makeWifiQr = () => {
@@ -926,9 +1098,68 @@ window.loadUploadedImage = (ev) => {
   reader.readAsDataURL(file);
 };
 
-const canvasToRasterBase64 = (trimBottom) => {
-  const w = canvas.width, h = canvas.height, widthBytes = w / 8;
-  const img = ctx.getImageData(0, 0, w, h).data;
+window.uploadOta = () => {
+  const input = document.getElementById('otaFile');
+  const file = input.files[0];
+  const msg = document.getElementById('otaMsg');
+  if (!file) { msg.textContent = 'Önce bir .bin dosyası seçin!'; return; }
+  if (!file.name.toLowerCase().endsWith('.bin')) {
+    msg.textContent = 'Lütfen sadece derlenmiş .bin uzantılı dosya seçin!';
+    return;
+  }
+
+  const btn = document.getElementById('otaBtn');
+  const wrap = document.getElementById('otaProgWrap');
+  const bar = document.getElementById('otaBar');
+
+  otaUploading = true;
+  btn.disabled = true;
+  wrap.style.display = 'block';
+  bar.style.width = '0%';
+  msg.textContent = 'Yükleme başlıyor... (%0)';
+
+  const fd = new FormData();
+  fd.append('firmware', file, file.name);
+
+  const xhr = new XMLHttpRequest();
+  xhr.open('POST', '/ota', true);
+
+  xhr.upload.onprogress = (e) => {
+    if (e.lengthComputable) {
+      const pct = Math.round((e.loaded / e.total) * 100);
+      bar.style.width = pct + '%';
+      msg.textContent = pct < 100 ? `Yazılıyor... (%${pct})` : 'Flash doğrulanıyor...';
+    }
+  };
+
+  xhr.onload = () => {
+    otaUploading = false;
+    btn.disabled = false;
+    msg.textContent = xhr.responseText || ('Durum: ' + xhr.status);
+    if (xhr.status === 200) {
+      bar.style.width = '100%';
+      setTimeout(() => { location.reload(); }, 5000);
+    }
+  };
+
+  xhr.onerror = () => {
+    otaUploading = false;
+    btn.disabled = false;
+    msg.textContent = 'Bağlantı koptu! ESP32 yeniden başlıyor olabilir, 5 saniye sonra sayfayı yenileyin.';
+  };
+
+  xhr.send(fd);
+};
+
+window.rebootEsp = async () => {
+  document.getElementById('otaMsg').textContent = 'ESP32 yeniden başlatılıyor...';
+  try { await fetch('/reboot', { method: 'POST' }); } catch(e) {}
+  setTimeout(() => { location.reload(); }, 4000);
+};
+
+const canvasToRasterBase64 = (cnv, c2d, trimBottom) => {
+  const w = cnv.width, h = cnv.height, widthBytes = w / 8;
+  const img = c2d.getImageData(0, 0, w, h).data;
 
   let actualH = h;
   if (trimBottom) {
@@ -937,7 +1168,7 @@ const canvasToRasterBase64 = (trimBottom) => {
       let hasDark = false;
       for (let x = 0; x < w; x++) {
         const i = (y * w + x) * 4;
-        if (img[i] < 128) { hasDark = true; break; }
+        if ((img[i] + img[i + 1] + img[i + 2]) < 510) { hasDark = true; break; }
       }
       if (hasDark) { lastDarkRow = y; break; }
     }
@@ -950,7 +1181,8 @@ const canvasToRasterBase64 = (trimBottom) => {
       let b = 0;
       for (let bit = 0; bit < 8; bit++) {
         const i = (y * w + bx * 8 + bit) * 4;
-        if (img[i] < 128) b |= (0x80 >> bit);
+        const lum = 0.299 * img[i] + 0.587 * img[i + 1] + 0.114 * img[i + 2];
+        if (lum < 170) b |= (0x80 >> bit);
       }
       bytes[y * widthBytes + bx] = b;
     }
@@ -964,6 +1196,7 @@ const canvasToRasterBase64 = (trimBottom) => {
 };
 
 const refreshStatus = async () => {
+  if (otaUploading) return;
   try {
     const r = await fetch('/status');
     const d = await r.json();
@@ -975,18 +1208,6 @@ const refreshStatus = async () => {
     } else {
       box.className = 'status err';
       txt.textContent = 'Yazıcı Bağlı Değil';
-    }
-    document.getElementById('fwBadge').textContent = d.fw || 'v2.0-OTA';
-    const otaBox = document.getElementById('otaStatus');
-    const otaBtn = document.getElementById('otaBtn');
-    if (d.otaReady) {
-      otaBox.className = 'status ok';
-      otaBox.textContent = `OTA Hazır (Maks. Yazılım Alanı: ${(d.otaMaxKb / 1024).toFixed(1)} MB)`;
-      otaBtn.disabled = false;
-    } else {
-      otaBox.className = 'status err';
-      otaBox.textContent = 'OTA Bölümü Yok! Partition Scheme: 16M Flash (3MB APP/9.9MB FATFS) seçin.';
-      otaBtn.disabled = true;
     }
   } catch(e) {}
 };
@@ -1017,88 +1238,78 @@ window.doPrint = async () => {
 
   try {
     const gapMode = document.getElementById('gapMode').value;
-    const copies  = document.getElementById('copies').value;
+    const copiesN = Math.max(1, Math.min(20, parseInt(document.getElementById('copies').value) || 1));
     const topMm   = document.getElementById('topMm').value;
     const botMm   = document.getElementById('bottomMm').value;
+    const shouldTrim = (gapMode !== '0') && document.getElementById('trimWhite').checked;
 
-    let r;
-    if (activeTab === 'txt' && document.getElementById('printMode').value === 'raw') {
+    const rawTpl = document.getElementById('text').value;
+    const hasSeq = (activeTab === 'txt') && (rawTpl.includes('{n}') || rawTpl.includes('{0n}'));
+    const isRaw  = (activeTab === 'txt' && document.getElementById('printMode').value === 'raw');
+
+    if (hasSeq) {
+      const seqStart = parseInt(document.getElementById('seqStart').value) || 1;
+      for (let i = 0; i < copiesN; i++) {
+        document.getElementById('msg').textContent = `Seri baskı (${i + 1}/${copiesN})...`;
+        const curTxt = formatSeqText(rawTpl, seqStart + i);
+        let r;
+        if (isRaw) {
+          const fs = parseInt(document.getElementById('fontSize').value);
+          const escSz = fs >= 42 ? 17 : (fs >= 28 ? 1 : 0);
+          const params = new URLSearchParams({
+            text: curTxt, align: document.getElementById('align').value,
+            size: escSz, bold: document.getElementById('bold').value,
+            copies: 1, gapMode, topMm, bottomMm: botMm
+          });
+          r = await fetch('/print_txt', { method: 'POST', body: params });
+        } else {
+          window.renderPreview(curTxt);
+          const raster = canvasToRasterBase64(canvas, ctx, shouldTrim);
+          const q = `w=${raster.widthBytes}&h=${raster.height}&copies=1&gapMode=${gapMode}&topMm=${topMm}&bottomMm=${botMm}`;
+          r = await fetch('/print_img?' + q, {
+            method: 'POST', headers: { 'Content-Type': 'text/plain' }, body: raster.b64
+          });
+        }
+        if (!r.ok) {
+          document.getElementById('msg').textContent = await r.text();
+          return;
+        }
+      }
+      document.getElementById('seqStart').value = seqStart + copiesN;
+      window.renderPreview();
+      document.getElementById('msg').textContent = `${copiesN} adet seri numaralı etiket yazdırıldı!`;
+    } else if (isRaw) {
       const fs = parseInt(document.getElementById('fontSize').value);
       const escSz = fs >= 42 ? 17 : (fs >= 28 ? 1 : 0);
       const params = new URLSearchParams({
-        text: document.getElementById('text').value,
-        align: document.getElementById('align').value,
-        size: escSz,
-        bold: document.getElementById('bold').value,
-        copies, gapMode, topMm, bottomMm: botMm
+        text: rawTpl, align: document.getElementById('align').value,
+        size: escSz, bold: document.getElementById('bold').value,
+        copies: copiesN, gapMode, topMm, bottomMm: botMm
       });
-      r = await fetch('/print_txt', { method: 'POST', body: params });
+      const r = await fetch('/print_txt', { method: 'POST', body: params });
+      document.getElementById('msg').textContent = await r.text();
+    } else if (activeTab === 'draw') {
+      const raster = canvasToRasterBase64(drawCanvas, drawCtx, shouldTrim);
+      const q = `w=${raster.widthBytes}&h=${raster.height}&copies=${copiesN}&gapMode=${gapMode}&topMm=${topMm}&bottomMm=${botMm}`;
+      const r = await fetch('/print_img?' + q, {
+        method: 'POST', headers: { 'Content-Type': 'text/plain' }, body: raster.b64
+      });
+      document.getElementById('msg').textContent = await r.text();
     } else {
       window.renderPreview();
-      const shouldTrim = (gapMode !== '0') && document.getElementById('trimWhite').checked;
-      const raster = canvasToRasterBase64(shouldTrim);
-      const q = `w=${raster.widthBytes}&h=${raster.height}&copies=${copies}&gapMode=${gapMode}&topMm=${topMm}&bottomMm=${botMm}`;
-      r = await fetch('/print_img?' + q, {
-        method: 'POST',
-        headers: { 'Content-Type': 'text/plain' },
-        body: raster.b64
+      const raster = canvasToRasterBase64(canvas, ctx, shouldTrim);
+      const q = `w=${raster.widthBytes}&h=${raster.height}&copies=${copiesN}&gapMode=${gapMode}&topMm=${topMm}&bottomMm=${botMm}`;
+      const r = await fetch('/print_img?' + q, {
+        method: 'POST', headers: { 'Content-Type': 'text/plain' }, body: raster.b64
       });
+      document.getElementById('msg').textContent = await r.text();
     }
-    document.getElementById('msg').textContent = await r.text();
   } catch(e) {
     document.getElementById('msg').textContent = 'Yazdırma başarısız oldu.';
   } finally {
     btn.disabled = false;
     refreshStatus();
   }
-};
-
-window.uploadOta = () => {
-  const file = document.getElementById('otaFile').files[0];
-  if (!file) {
-    document.getElementById('msg').textContent = 'Önce bir .bin dosyası seçin!';
-    return;
-  }
-  const btn = document.getElementById('otaBtn');
-  const wrap = document.getElementById('otaProgWrap');
-  const bar = document.getElementById('otaProgBar');
-  btn.disabled = true;
-  wrap.style.display = 'block';
-  bar.style.width = '0%';
-  document.getElementById('msg').textContent = 'OTA yükleniyor... Gücü kesmeyin!';
-
-  const form = new FormData();
-  form.append('firmware', file, file.name);
-
-  const xhr = new XMLHttpRequest();
-  xhr.open('POST', '/ota', true);
-  xhr.upload.onprogress = (e) => {
-    if (e.lengthComputable) {
-      const pct = Math.round((e.loaded / e.total) * 100);
-      bar.style.width = pct + '%';
-      document.getElementById('msg').textContent = `Yükleniyor: %${pct}`;
-    }
-  };
-  xhr.onload = () => {
-    document.getElementById('msg').textContent = xhr.responseText || 'Tamamlandı.';
-    if (xhr.status === 200) {
-      bar.style.width = '100%';
-      setTimeout(() => location.reload(), 6000);
-    } else {
-      btn.disabled = false;
-    }
-  };
-  xhr.onerror = () => {
-    document.getElementById('msg').textContent = 'Bağlantı kesildi! Kart yeniden başlamış olabilir.';
-    btn.disabled = false;
-  };
-  xhr.send(form);
-};
-
-window.rebootEsp = async () => {
-  document.getElementById('msg').textContent = 'ESP32 yeniden başlatılıyor...';
-  try { await fetch('/reboot', { method: 'POST' }); } catch(e) {}
-  setTimeout(() => location.reload(), 5000);
 };
 
 const loadSettings = async () => {
@@ -1119,8 +1330,11 @@ const loadSettings = async () => {
     document.getElementById('dither').value  = s.dith;
     document.getElementById('threshold').value = s.thr;
     document.getElementById('thrVal').textContent = s.thr;
+    window.resizeDrawCanvas();
     window.renderPreview();
-  } catch(e) {}
+  } catch(e) {
+    window.resizeDrawCanvas();
+  }
 };
 
 window.saveSettings = async () => {
@@ -1194,7 +1408,7 @@ loadPresets = async () => {
 };
 
 window.savePreset = async () => {
-  if (activeTab === 'img' || activeTab === 'ota') {
+  if (activeTab !== 'txt' && activeTab !== 'qr') {
     document.getElementById('msg').textContent = 'Şablon kaydı Metin ve QR sekmeleri içindir.';
     return;
   }
@@ -1214,11 +1428,90 @@ window.savePreset = async () => {
 
 loadSettings();
 loadPresets();
+window.loadSysInfo();
 refreshStatus();
 setInterval(refreshStatus, 6000);
 </script>
 </body>
 </html>)HTML";
+
+void handleOtaUpload() {
+  HTTPUpload& upload = server.upload();
+
+  if (upload.status == UPLOAD_FILE_START) {
+    otaInProgress = true;
+    otaSuccess = false;
+    otaErr = "";
+    Serial.printf("[OTA] Basliyor: %s\n", upload.filename.c_str());
+
+    if (pClient && pClient->isConnected()) {
+      pClient->disconnect();
+    }
+    bleConnected = false;
+    pWriteChar = nullptr;
+
+    if (!Update.begin(UPDATE_SIZE_UNKNOWN, U_FLASH)) {
+      otaErr = Update.errorString();
+      Serial.printf("[OTA] Baslatma hatasi: %s\n", otaErr.c_str());
+    }
+  } else if (upload.status == UPLOAD_FILE_WRITE) {
+    if (!otaErr.length()) {
+      if (Update.write(upload.buf, upload.currentSize) != upload.currentSize) {
+        otaErr = Update.errorString();
+        Serial.printf("[OTA] Yazma hatasi: %s\n", otaErr.c_str());
+      }
+    }
+    yield();
+  } else if (upload.status == UPLOAD_FILE_END) {
+    if (!otaErr.length()) {
+      if (Update.end(true)) {
+        otaSuccess = true;
+        Serial.printf("[OTA] Basarili! Toplam: %u bayt\n", upload.totalSize);
+      } else {
+        otaErr = Update.errorString();
+        Serial.printf("[OTA] Bitis hatasi: %s\n", otaErr.c_str());
+      }
+    } else {
+      Update.abort();
+    }
+    otaInProgress = false;
+  } else if (upload.status == UPLOAD_FILE_ABORTED) {
+    Update.abort();
+    otaInProgress = false;
+    otaSuccess = false;
+    otaErr = "Yukleme yarida kesildi.";
+    Serial.println("[OTA] Iptal edildi.");
+  }
+}
+
+void handleOtaDone() {
+  server.sendHeader("Connection", "close");
+  if (otaSuccess && !Update.hasError()) {
+    server.send(200, "text/plain; charset=utf-8", "Guncelleme basarili! ESP32 yeniden baslatiliyor...");
+    shouldReboot = true;
+    rebootAt = millis() + 800;
+  } else {
+    String msg = "OTA Hatasi: " + (otaErr.length() ? otaErr : String(Update.errorString()));
+    msg += " (Partition Scheme ayarinin OTA desteklediginden emin ol.)";
+    server.send(500, "text/plain; charset=utf-8", msg);
+  }
+}
+
+void handleSysInfo() {
+  String j = "{";
+  j += "\"fw\":\"" + String(FW_VERSION) + "\",";
+  j += "\"heapKB\":" + String(ESP.getFreeHeap() / 1024) + ",";
+  j += "\"psramMB\":" + String(ESP.getPsramSize() / (1024 * 1024)) + ",";
+  j += "\"flashMB\":" + String(ESP.getFlashChipSize() / (1024 * 1024));
+  j += "}";
+  server.send(200, "application/json", j);
+}
+
+void handleReboot() {
+  server.send(200, "text/plain; charset=utf-8", "Yeniden baslatiliyor...");
+  shouldReboot = true;
+  rebootAt = millis() + 500;
+}
 
 void handleRoot() {
   server.send_P(200, "text/html; charset=utf-8", INDEX_HTML);
@@ -1230,89 +1523,17 @@ void handleNotFound() {
 }
 
 void handleStatus() {
-  const esp_partition_t* nextPart = esp_ota_get_next_update_partition(NULL);
-  size_t otaKb = nextPart ? (nextPart->size / 1024) : 0;
-  String json = "{";
-  json += "\"connected\":" + String(isPrinterReady() ? "true" : "false") + ",";
-  json += "\"otaReady\":"  + String(nextPart != nullptr ? "true" : "false") + ",";
-  json += "\"otaMaxKb\":"  + String(otaKb) + ",";
-  json += "\"fw\":\"" + String(FW_VER) + "\"";
-  json += "}";
+  String json = String("{\"connected\":") + (isPrinterReady() ? "true" : "false") + "}";
   server.send(200, "application/json", json);
 }
 
 void handleReconnect() {
-  if (isPrinting || isUpdating) {
+  if (isPrinting || otaInProgress) {
     server.send(409, "text/plain; charset=utf-8", "Islem suruyor, bekleyin.");
     return;
   }
   bool ok = connectToPrinter();
   server.send(200, "text/plain; charset=utf-8", ok ? "Yaziciya baglandi!" : "Yazici bulunamadi! Acik oldugundan emin ol.");
-}
-
-void handleReboot() {
-  if (isUpdating) {
-    server.send(409, "text/plain; charset=utf-8", "Guncelleme suruyor!");
-    return;
-  }
-  server.send(200, "text/plain; charset=utf-8", "Yeniden baslatiliyor...");
-  delay(400);
-  ESP.restart();
-}
-
-void handleOtaUpload() {
-  HTTPUpload& upload = server.upload();
-
-  if (upload.status == UPLOAD_FILE_START) {
-    otaOk = false;
-    if (isPrinting) return;
-    isUpdating = true;
-
-    // OTA sirasinda flash ve radyo cakismasini onlemek icin BLE'yi kapat
-    if (pClient && pClient->isConnected()) {
-      pClient->disconnect();
-    }
-    bleConnected = false;
-    pWriteChar = nullptr;
-
-    Serial.printf("[OTA] Basliyor: %s\n", upload.filename.c_str());
-    if (!Update.begin(UPDATE_SIZE_UNKNOWN, U_FLASH)) {
-      Update.printError(Serial);
-    }
-  } else if (upload.status == UPLOAD_FILE_WRITE) {
-    if (isUpdating && !Update.hasError()) {
-      if (Update.write(upload.buf, upload.currentSize) != upload.currentSize) {
-        Update.printError(Serial);
-      }
-      yield();
-    }
-  } else if (upload.status == UPLOAD_FILE_END) {
-    if (isUpdating && !Update.hasError()) {
-      if (Update.end(true)) {
-        otaOk = true;
-        Serial.printf("[OTA] Tamamlandi: %u bayt\n", upload.totalSize);
-      } else {
-        Update.printError(Serial);
-      }
-    }
-  } else if (upload.status == UPLOAD_FILE_ABORTED) {
-    Update.abort();
-    isUpdating = false;
-    otaOk = false;
-    Serial.println("[OTA] Iptal edildi.");
-  }
-}
-
-void handleOtaDone() {
-  if (otaOk && !Update.hasError()) {
-    server.sendHeader("Connection", "close");
-    server.send(200, "text/plain; charset=utf-8", "Guncelleme basarili! ESP32 yeniden baslatiliyor...");
-    delay(800);
-    ESP.restart();
-  } else {
-    isUpdating = false;
-    server.send(500, "text/plain; charset=utf-8", "OTA Hatasi: " + String(Update.errorString()));
-  }
 }
 
 void handleGapTest() {
@@ -1440,8 +1661,8 @@ void handleDeletePreset() {
 }
 
 void handlePrintImage() {
-  if (isPrinting || isUpdating) {
-    server.send(409, "text/plain; charset=utf-8", "Su an baska bir islem suruyor.");
+  if (isPrinting || otaInProgress) {
+    server.send(409, "text/plain; charset=utf-8", "Islem suruyor, bekleyin.");
     return;
   }
   if (!isPrinterReady()) {
@@ -1492,8 +1713,8 @@ void handlePrintImage() {
 }
 
 void handlePrintText() {
-  if (isPrinting || isUpdating) {
-    server.send(409, "text/plain; charset=utf-8", "Su an baska bir islem suruyor.");
+  if (isPrinting || otaInProgress) {
+    server.send(409, "text/plain; charset=utf-8", "Islem suruyor, bekleyin.");
     return;
   }
   if (!isPrinterReady()) {
@@ -1539,7 +1760,7 @@ void handlePrintText() {
 void setup() {
   Serial.begin(115200);
   delay(1200);
-  Serial.println("\n=== ESP32-S3 Etiket Istasyonu PRO + OTA ===");
+  Serial.printf("\n=== ESP32-S3 Etiket Istasyonu %s ===\n", FW_VERSION);
 
   WiFi.mode(WIFI_AP);
   WiFi.softAPConfig(apIP, apIP, IPAddress(255, 255, 255, 0));
@@ -1553,9 +1774,9 @@ void setup() {
 
   server.on("/", HTTP_GET, handleRoot);
   server.on("/status", HTTP_GET, handleStatus);
-  server.on("/reconnect", HTTP_POST, handleReconnect);
+  server.on("/sysinfo", HTTP_GET, handleSysInfo);
   server.on("/reboot", HTTP_POST, handleReboot);
-  server.on("/ota", HTTP_POST, handleOtaDone, handleOtaUpload);
+  server.on("/reconnect", HTTP_POST, handleReconnect);
   server.on("/gap", HTTP_POST, handleGapTest);
   server.on("/settings", HTTP_GET, handleGetSettings);
   server.on("/settings", HTTP_POST, handleSaveSettings);
@@ -1564,6 +1785,7 @@ void setup() {
   server.on("/presets/del", HTTP_POST, handleDeletePreset);
   server.on("/print_img", HTTP_POST, handlePrintImage);
   server.on("/print_txt", HTTP_POST, handlePrintText);
+  server.on("/ota", HTTP_POST, handleOtaDone, handleOtaUpload);
   server.onNotFound(handleNotFound);
   server.begin();
 
@@ -1572,6 +1794,9 @@ void setup() {
 }
 
 void loop() {
+  if (shouldReboot && (long)(millis() - rebootAt) >= 0) {
+    ESP.restart();
+  }
   dnsServer.processNextRequest();
   server.handleClient();
 }
