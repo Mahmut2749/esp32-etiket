@@ -1,0 +1,47 @@
+name: ESP32-S3 Firmware Derle
+on:
+  push:
+    paths:
+      - 'etiket_yazici/**'
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Kodlari indir
+        uses: actions/checkout@v4
+
+      - name: Arduino CLI kur
+        uses: arduino/setup-arduino-cli@v2
+
+      - name: ESP32 cekirdegini onbellege al
+        uses: actions/cache@v4
+        with:
+          path: ~/.arduino15
+          key: esp32-core-v3
+
+      - name: ESP32 kart paketini kur
+        run: |
+          arduino-cli config init --overwrite
+          arduino-cli config set board_manager.additional_urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
+          arduino-cli core update-index
+          arduino-cli core install esp32:esp32
+
+      - name: ESP32-S3-N16R8 icin derle
+        run: |
+          arduino-cli compile \
+            --fqbn esp32:esp32:esp32s3:FlashSize=16M,PartitionScheme=app3M_fat9M_16MB,PSRAM=opi,CDCOnBoot=cdc \
+            --output-dir build \
+            etiket_yazici
+
+      - name: Sadece OTA .bin dosyasini ayir
+        run: |
+          mkdir -p ota_out
+          cp build/etiket_yazici.ino.bin ota_out/etiket_yazici.ino.bin
+
+      - name: Firmware dosyasini indirilebilir yap
+        uses: actions/upload-artifact@v4
+        with:
+          name: ESP32-S3-OTA-Firmware
+          path: ota_out/etiket_yazici.ino.bin
