@@ -15,6 +15,7 @@ const char* AP_SSID    = "ESP32-Etiket";
 const char* AP_PASS    = "12345678";
 // ==========================================
 
+// Hedef BLE termal yazici bilgileri ve GATT servis/karakteristik UUID'leri
 static const char* PRINTER_NAME = "P2_30BB";
 static const char* PRINTER_MAC  = "86:67:7a:bb:30:bb";
 
@@ -52,10 +53,12 @@ class PrinterClientCallback : public BLEClientCallbacks {
 
 static PrinterClientCallback clientCallbacks;
 
+// Yazicinin BLE uzerinden bagli, yazmaya hazir ve OTA modunda olmadigini dogrular
 bool isPrinterReady() {
   return !otaInProgress && bleConnected && pClient != nullptr && pClient->isConnected() && pWriteChar != nullptr;
 }
 
+// JSON yanitlari icin ozel karakterleri kacis dizisine donusturur
 String jsonEscape(const String& in) {
   String out;
   out.reserve(in.length() + 8);
@@ -71,6 +74,7 @@ String jsonEscape(const String& in) {
   return out;
 }
 
+// Ham byte verisini BLE paket sinirina uygun 20 byte'lik parcalar halinde gonderir
 void sendBytes(const uint8_t* data, size_t len) {
   if (!isPrinterReady()) return;
 
@@ -86,6 +90,7 @@ void sendBytes(const uint8_t* data, size_t len) {
   }
 }
 
+// Temel ESC/POS kontrol komutlari (sifirlama, hizalama, kalinlik, boyut, kod sayfasi)
 void escInit() {
   const uint8_t cmd[] = {0x1B, 0x40};
   sendBytes(cmd, sizeof(cmd));
@@ -111,6 +116,7 @@ void escCodePage(uint8_t page) {
   sendBytes(cmd, sizeof(cmd));
 }
 
+// Kagidi belirtilen milimetre kadar ilerletir (203 DPI = 8 nokta/mm)
 void feedMm(int mm) {
   if (mm <= 0) return;
   int dots = mm * 8;
@@ -122,6 +128,7 @@ void feedMm(int mm) {
   }
 }
 
+// Bosluklu etiket sensoru (0x0C / 1D 0C) ile sonraki etikete hizalar ve ek pay verir
 void feedToGap(uint8_t mode, int extraMm) {
   if (mode == 1) {
     const uint8_t cmd[] = {0x0C};
@@ -135,6 +142,7 @@ void feedToGap(uint8_t mode, int extraMm) {
   }
 }
 
+// 1-bit raster goruntuyu 24 satirlik seritler (GS v 0) halinde yaziciya aktarir
 void printRasterBitmap(const uint8_t* bitmap, uint16_t widthBytes, uint16_t height) {
   const uint16_t stripRows = 24;
   for (uint16_t y = 0; y < height; y += stripRows) {
@@ -161,6 +169,7 @@ int b64Val(char c) {
   return -1;
 }
 
+// Web arayuzunden gelen Base64 kodlu 1-bit bitmap verisini ham byte dizisine cozer
 size_t decodeBase64(const String& in, uint8_t* out, size_t maxOut) {
   size_t outLen = 0;
   uint32_t val = 0;
@@ -180,6 +189,7 @@ size_t decodeBase64(const String& in, uint8_t* out, size_t maxOut) {
   return outLen;
 }
 
+// UTF-8 Turkce karakterleri yazicinin destekledigi CP857 kod sayfasina donusturur
 size_t utf8ToCp857(const String& src, uint8_t* dst, size_t maxLen) {
   size_t out = 0;
   size_t len = src.length();
@@ -215,6 +225,7 @@ size_t utf8ToCp857(const String& src, uint8_t* dst, size_t maxLen) {
   return out;
 }
 
+// 4 saniyelik aktif BLE taramasi ile hedef yaziciyi bulur ve yazma karakteristigine baglanir
 bool connectToPrinter() {
   if (otaInProgress) return false;
   if (isPrinterReady()) return true;
@@ -1435,6 +1446,7 @@ setInterval(refreshStatus, 6000);
 </body>
 </html>)HTML";
 
+// HTTP POST /ota uzerinden gelen .bin firmware dosyasini parcali olarak flash bellege yazar
 void handleOtaUpload() {
   HTTPUpload& upload = server.upload();
 
@@ -1484,6 +1496,7 @@ void handleOtaUpload() {
   }
 }
 
+// OTA yazma sonucunu istemciye bildirir ve basariliysa ESP32-S3'u yeniden baslatir
 void handleOtaDone() {
   server.sendHeader("Connection", "close");
   if (otaSuccess && !Update.hasError()) {
@@ -1660,6 +1673,7 @@ void handleDeletePreset() {
   server.send(200, "text/plain; charset=utf-8", "Sablon silindi.");
 }
 
+// /print_img istegindeki Base64 raster bitmap'i PSRAM/RAM'e cozup kopya adedince yazdirir
 void handlePrintImage() {
   if (isPrinting || otaInProgress) {
     server.send(409, "text/plain; charset=utf-8", "Islem suruyor, bekleyin.");
@@ -1712,6 +1726,7 @@ void handlePrintImage() {
   server.send(200, "text/plain; charset=utf-8", String(copies) + " adet etiket yazdirildi!");
 }
 
+// /print_txt istegindeki metni CP857 formatina cevirip ESC/POS komutlariyla yazdirir
 void handlePrintText() {
   if (isPrinting || otaInProgress) {
     server.send(409, "text/plain; charset=utf-8", "Islem suruyor, bekleyin.");
@@ -1757,6 +1772,7 @@ void handlePrintText() {
   server.send(200, "text/plain; charset=utf-8", String(copies) + " metin etiketi yazdirildi!");
 }
 
+// Wi-Fi AP, Captive Portal DNS, HTTP sunucu rotalari ve BLE istemcisini baslatir
 void setup() {
   Serial.begin(115200);
   delay(1200);
@@ -1793,6 +1809,7 @@ void setup() {
   connectToPrinter();
 }
 
+// Planli yeniden baslatma, DNS yonlendirme ve HTTP isteklerini isler
 void loop() {
   if (shouldReboot && (long)(millis() - rebootAt) >= 0) {
     ESP.restart();
