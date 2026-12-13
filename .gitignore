@@ -1,1 +1,28 @@
+# Arduino / ESP32 build outputs
+build/
+ota_out/
+*.bin
+*.elf
+*.map
+*.hex
+*.eep
+*.d
+*.o
+*.a
 
+# IDE & Editor files
+.vscode/
+.idea/
+*.sublime-project
+*.sublime-workspace
+*.swp
+*.swo
+*~
+
+# OS generated files
+.DS_Store
+.AppleDouble
+.LSOverride
+Thumbs.db
+ehthumbs.db
+Desktop.ini
