@@ -75,78 +75,78 @@ String jsonEscape(const String& in) {
 }
 
 // Ham byte verisini BLE paket sinirina uygun 20 byte'lik parcalar halinde gonderir
-void sendBytes(const uint8_t* data, size_t len) {
-  if (!isPrinterReady()) return;
+bool sendBytes(const uint8_t* data, size_t len) {
+  if (!isPrinterReady()) return false;
 
   const size_t chunkSize = 20;
   bool requireResponse = !pWriteChar->canWriteNoResponse();
 
   for (size_t i = 0; i < len; i += chunkSize) {
-    if (!isPrinterReady()) return;
+    if (!isPrinterReady()) return false;
     size_t currentLen = (len - i < chunkSize) ? (len - i) : chunkSize;
     pWriteChar->writeValue((uint8_t*)(data + i), currentLen, requireResponse);
     delay(10);
     yield();
   }
+  return isPrinterReady();
 }
 
 // Temel ESC/POS kontrol komutlari (sifirlama, hizalama, kalinlik, boyut, kod sayfasi)
-void escInit() {
+bool escInit() {
   const uint8_t cmd[] = {0x1B, 0x40};
-  sendBytes(cmd, sizeof(cmd));
+  return sendBytes(cmd, sizeof(cmd));
 }
 
-void escAlign(uint8_t align) {
+bool escAlign(uint8_t align) {
   const uint8_t cmd[] = {0x1B, 0x61, align};
-  sendBytes(cmd, sizeof(cmd));
+  return sendBytes(cmd, sizeof(cmd));
 }
 
-void escBold(bool on) {
+bool escBold(bool on) {
   const uint8_t cmd[] = {0x1B, 0x45, (uint8_t)(on ? 1 : 0)};
-  sendBytes(cmd, sizeof(cmd));
+  return sendBytes(cmd, sizeof(cmd));
 }
 
-void escSize(uint8_t size) {
+bool escSize(uint8_t size) {
   const uint8_t cmd[] = {0x1D, 0x21, size};
-  sendBytes(cmd, sizeof(cmd));
+  return sendBytes(cmd, sizeof(cmd));
 }
 
-void escCodePage(uint8_t page) {
+bool escCodePage(uint8_t page) {
   const uint8_t cmd[] = {0x1B, 0x74, page};
-  sendBytes(cmd, sizeof(cmd));
+  return sendBytes(cmd, sizeof(cmd));
 }
 
 // Kagidi belirtilen milimetre kadar ilerletir (203 DPI = 8 nokta/mm)
-void feedMm(int mm) {
-  if (mm <= 0) return;
+bool feedMm(int mm) {
+  if (mm <= 0) return true;
   int dots = mm * 8;
   while (dots > 0) {
     uint8_t step = (dots > 255) ? 255 : (uint8_t)dots;
     const uint8_t cmd[] = {0x1B, 0x4A, step};
-    sendBytes(cmd, sizeof(cmd));
+    if (!sendBytes(cmd, sizeof(cmd))) return false;
     dots -= step;
   }
+  return true;
 }
 
 // Bosluklu etiket sensoru (0x0C / 1D 0C) ile sonraki etikete hizalar ve ek pay verir
-void feedToGap(uint8_t mode, int extraMm) {
+bool feedToGap(uint8_t mode, int extraMm) {
   if (mode == 1) {
     const uint8_t cmd[] = {0x0C};
-    sendBytes(cmd, sizeof(cmd));
+    if (!sendBytes(cmd, sizeof(cmd))) return false;
   } else if (mode == 2) {
     const uint8_t cmd[] = {0x1D, 0x0C};
-    sendBytes(cmd, sizeof(cmd));
+    if (!sendBytes(cmd, sizeof(cmd))) return false;
   }
-  if (extraMm > 0) {
-    feedMm(extraMm);
-  }
+  return feedMm(extraMm);
 }
 
 // 1-bit raster goruntuyu 24 satirlik seritler (GS v 0) halinde yaziciya aktarir
-void printRasterBitmap(const uint8_t* bitmap, uint16_t widthBytes, uint16_t height) {
+bool printRasterBitmap(const uint8_t* bitmap, uint16_t widthBytes, uint16_t height) {
   const uint16_t stripRows = 24;
   for (uint16_t y = 0; y < height; y += stripRows) {
-    if (!isPrinterReady()) return;
+    if (!isPrinterReady()) return false;
     uint16_t h = (height - y < stripRows) ? (height - y) : stripRows;
 
     uint8_t header[8] = {
@@ -154,10 +154,13 @@ void printRasterBitmap(const uint8_t* bitmap, uint16_t widthBytes, uint16_t heig
       (uint8_t)(widthBytes & 0xFF), (uint8_t)((widthBytes >> 8) & 0xFF),
       (uint8_t)(h & 0xFF),          (uint8_t)((h >> 8) & 0xFF)
     };
-    sendBytes(header, sizeof(header));
-    sendBytes(bitmap + ((size_t)y * widthBytes), (size_t)h * widthBytes);
+    if (!sendBytes(header, sizeof(header)) ||
+        !sendBytes(bitmap + ((size_t)y * widthBytes), (size_t)h * widthBytes)) {
+      return false;
+    }
     delay(20);
   }
+  return isPrinterReady();
 }
 
 int b64Val(char c) {
@@ -1282,13 +1285,16 @@ window.doPrint = async () => {
           });
         }
         if (!r.ok) {
-          document.getElementById('msg').textContent = await r.text();
+          document.getElementById('seqStart').value = seqStart + i;
+          window.renderPreview();
+          document.getElementById('msg').textContent =
+            `${i}/${copiesN} seri etiket verisi gönderildi. ${await r.text()}`;
           return;
         }
       }
       document.getElementById('seqStart').value = seqStart + copiesN;
       window.renderPreview();
-      document.getElementById('msg').textContent = `${copiesN} adet seri numaralı etiket yazdırıldı!`;
+      document.getElementById('msg').textContent = `${copiesN} adet seri numaralı etiket verisi gönderildi.`;
     } else if (isRaw) {
       const fs = parseInt(document.getElementById('fontSize').value);
       const escSz = fs >= 42 ? 17 : (fs >= 28 ? 1 : 0);
@@ -1673,6 +1679,17 @@ void handleDeletePreset() {
   server.send(200, "text/plain; charset=utf-8", "Sablon silindi.");
 }
 
+// Tamamlanan aktarimlari bildirir; yazicinin kagida bastigini garanti etmez.
+void sendPrintResult(int sent, int requested) {
+  String summary = String(sent) + "/" + String(requested) + " etiket verisi gonderildi.";
+  if (sent < requested) {
+    summary += " Bluetooth baglantisi kesildi. Son etiketi kontrol edip yeniden baglan.";
+    server.send(503, "text/plain; charset=utf-8", summary);
+  } else {
+    server.send(200, "text/plain; charset=utf-8", summary);
+  }
+}
+
 // /print_img istegindeki Base64 raster bitmap'i PSRAM/RAM'e cozup kopya adedince yazdirir
 void handlePrintImage() {
   if (isPrinting || otaInProgress) {
@@ -1713,17 +1730,17 @@ void handlePrintImage() {
   }
 
   isPrinting = true;
-  for (int c = 0; c < copies; c++) {
-    escInit();
-    if (topMm > 0) feedMm(topMm);
-    printRasterBitmap(bitmap, widthBytes, height);
-    feedToGap(gapMode, bottomMm);
+  int sent = 0;
+  for (; sent < copies; ++sent) {
+    if (!escInit() || !feedMm(topMm) ||
+        !printRasterBitmap(bitmap, widthBytes, height) ||
+        !feedToGap(gapMode, bottomMm) || !isPrinterReady()) break;
     delay(300);
   }
   isPrinting = false;
   free(bitmap);
 
-  server.send(200, "text/plain; charset=utf-8", String(copies) + " adet etiket yazdirildi!");
+  sendPrintResult(sent, copies);
 }
 
 // /print_txt istegindeki metni CP857 formatina cevirip ESC/POS komutlariyla yazdirir
@@ -1756,20 +1773,17 @@ void handlePrintText() {
   size_t len = utf8ToCp857(text + "\n", buf, sizeof(buf));
 
   isPrinting = true;
-  for (int c = 0; c < copies; c++) {
-    escInit();
-    escCodePage(18);
-    if (topMm > 0) feedMm(topMm);
-    escAlign(align);
-    escBold(bold);
-    escSize(size);
-    sendBytes(buf, len);
-    feedToGap(gapMode, bottomMm);
+  int sent = 0;
+  for (; sent < copies; ++sent) {
+    if (!escInit() || !escCodePage(18) || !feedMm(topMm) ||
+        !escAlign(align) || !escBold(bold) || !escSize(size) ||
+        !sendBytes(buf, len) || !feedToGap(gapMode, bottomMm) ||
+        !isPrinterReady()) break;
     delay(250);
   }
   isPrinting = false;
 
-  server.send(200, "text/plain; charset=utf-8", String(copies) + " metin etiketi yazdirildi!");
+  sendPrintResult(sent, copies);
 }
 
 // Wi-Fi AP, Captive Portal DNS, HTTP sunucu rotalari ve BLE istemcisini baslatir
